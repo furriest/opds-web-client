@@ -4,8 +4,14 @@
 let cfg = null          // {url, username, hasPassword}
 let navStack = []       // [{title, url}]
 let searchUrl = null    // OpenSearch URL template with {searchTerms}
-let lastFeedData = null // last loaded feed, kept so the language filter can re-render without a refetch
+let lastFeedData = null // last loaded feed
+let currentUrl = null   // URL of the feed on screen
+let loadSeq = 0         // number of the latest loadFeed call; older ones are discarded
 let langFilter = localStorage.getItem('langFilter') || 'ru'
+// Books that name no language: 'hide' them while a language is selected, or
+// count them as being in unknownLang.
+let unknownMode = localStorage.getItem('unknownMode') || 'hide'
+let unknownLang = localStorage.getItem('unknownLang') || 'ru'
 
 // ── DOM refs ──────────────────────────────────────────────────────────────────
 const $ = id => document.getElementById(id)
@@ -30,6 +36,8 @@ const dom = {
   fieldUrl:      $('field-url'),
   fieldUser:     $('field-username'),
   fieldPw:       $('field-password'),
+  fieldUnkMode:  $('field-unknown-mode'),
+  fieldUnkLang:  $('field-unknown-lang'),
   btnCancelSetup:$('btn-cancel-setup'),
   btnConnect:    $('btn-connect'),
   btnConnLabel:  $('btn-connect-label'),
@@ -84,11 +92,13 @@ async function saveConfig(url, username, password) {
 
 // ── Feed loading ──────────────────────────────────────────────────────────────
 async function loadFeed(url, push = true) {
+  const seq = ++loadSeq
   setLoading(true)
   hideError()
 
   try {
-    const r = await fetch(`/api/feed?url=${encodeURIComponent(url)}`)
+    const r = await fetch(`/api/feed?url=${encodeURIComponent(url)}&lang=${encodeURIComponent(langParam())}`)
+    if (seq !== loadSeq) return
     if (r.status === 401) { showSetup(!!cfg); return }
     if (!r.ok) {
       let msg = `Server error (${r.status})`
@@ -97,6 +107,8 @@ async function loadFeed(url, push = true) {
     }
 
     const data = await r.json()
+    if (seq !== loadSeq) return
+    currentUrl = url
     searchUrl = data.searchUrl || null
     lastFeedData = data
 
@@ -122,9 +134,9 @@ async function loadFeed(url, push = true) {
     renderBreadcrumb()
     renderSearch()
   } catch (e) {
-    showError(e.message)
+    if (seq === loadSeq) showError(e.message)
   } finally {
-    setLoading(false)
+    if (seq === loadSeq) setLoading(false)
   }
 }
 
@@ -135,7 +147,9 @@ function renderFeed(data) {
 
   const entries = data.entries || []
   if (!entries.length) {
-    dom.content.innerHTML = '<p class="empty">No entries found.</p>'
+    dom.content.innerHTML = langFilter === 'all'
+      ? '<p class="empty">No entries found.</p>'
+      : '<p class="empty">Для выбранного языка ничего не найдено. Попробуйте «Все языки».</p>'
     return
   }
 
@@ -215,7 +229,7 @@ function mkBookCard(entry) {
   const readLink = epubFile ? opdsUrlToReadPath(epubFile.url) : null
   const readBtn  = readLink ? `<a class="fmt-btn fmt-read" href="${esc(readLink)}" title="Read online">online</a>` : ''
 
-  const langBadge = entry.language ? `<div class="lang-badge">${esc(entry.language.toUpperCase())}</div>` : ''
+  const langBadge = entry.language && entry.language.length <= 3 ? `<div class="lang-badge">${esc(entry.language.toUpperCase())}</div>` : ''
 
   // Series: clickable link to the series listing when the server gave us one, plain text otherwise
   const seriesLabel = entry.series ? entry.series + (entry.seriesIndex ? ` #${entry.seriesIndex}` : '') : ''
@@ -297,7 +311,27 @@ function renderBreadcrumb() {
 }
 
 function matchesLangFilter(entry) {
-  return langFilter === 'all' || entry.language === langFilter
+  return langFilter === 'all' || entry.language === langFilter ||
+    (!entry.language && unknownCountsAsSelected())
+}
+
+function unknownCountsAsSelected() {
+  return unknownMode === 'assume' && unknownLang === langFilter
+}
+
+// The filter as sent to the server; "und" stands for books naming no language
+function langParam() {
+  if (langFilter === 'all') return ''
+  return langFilter + (unknownCountsAsSelected() ? ',und' : '')
+}
+
+// Reload the current feed after the filter changes. Page N of the old list
+// means nothing in the new one, so go back to the first page.
+function reloadForLang() {
+  if (!cfg) return
+  const url = currentUrl || browserPathToOpdsUrl()
+  const first = lastFeedData?.links?.first || url
+  loadFeed(first, first !== url)
 }
 
 function renderSearch() {
@@ -343,10 +377,26 @@ function showSetup(canCancel = true) {
     dom.fieldPw.placeholder = 'leave blank if not required'
   }
 
+  dom.fieldUnkMode.value = unknownMode
+  dom.fieldUnkLang.value = unknownLang
+  syncUnknownLang()
+
   dom.btnCancelSetup.classList.toggle('hidden', !canCancel)
   dom.overlay.classList.remove('hidden')
   hideModalError()
   setTimeout(() => dom.fieldUrl.focus(), 50)
+}
+
+// The language choice only means something in 'assume' mode
+function syncUnknownLang() {
+  dom.fieldUnkLang.disabled = dom.fieldUnkMode.value !== 'assume'
+}
+
+function saveUnknownPrefs() {
+  unknownMode = dom.fieldUnkMode.value
+  unknownLang = dom.fieldUnkLang.value
+  localStorage.setItem('unknownMode', unknownMode)
+  localStorage.setItem('unknownLang', unknownLang)
 }
 
 function hideSetup() {
@@ -383,27 +433,17 @@ function bindEvents() {
 
     const url = dom.fieldUrl.value.trim().replace(/\/$/, '')
     const username = dom.fieldUser.value.trim()
-    let password = dom.fieldPw.value
+    const password = dom.fieldPw.value // blank = keep the stored one, see handleConfig
 
     if (!url) { showModalError('Server URL is required.'); dom.fieldUrl.focus(); return }
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
       showModalError('URL must start with http:// or https://'); dom.fieldUrl.focus(); return
     }
 
-    // Keep existing password if field is blank and config already exists
-    if (!password && cfg?.hasPassword) {
-      // Re-fetch old cfg to get actual password — we can't, it's httpOnly.
-      // Instead send sentinel "" which the server interprets as "keep existing".
-      // Actually we must POST again. If field is blank and hasPassword, we
-      // omit the password field so the server keeps the old cookie value.
-      // Simple approach: if blank and had password, send old cookie as-is by
-      // just not including password in the POST (server always replaces cookie).
-      // We'll handle by sending empty string and relying on UI note.
-    }
-
     setConnecting(true)
     try {
       await saveConfig(url, username, password)
+      saveUnknownPrefs()
       await loadConfig()
       hideSetup()
       navStack = []
@@ -420,6 +460,8 @@ function bindEvents() {
     dom.fieldPw.type = isPw ? 'text' : 'password'
   })
 
+  dom.fieldUnkMode.addEventListener('change', syncUnknownLang)
+
   dom.btnTheme.addEventListener('click', toggleTheme)
 
   // Search
@@ -430,7 +472,7 @@ function bindEvents() {
   dom.langFilter.addEventListener('change', () => {
     langFilter = dom.langFilter.value
     localStorage.setItem('langFilter', langFilter)
-    if (lastFeedData) renderFeed(lastFeedData)
+    reloadForLang()
   })
 
   // Tooltip positioning

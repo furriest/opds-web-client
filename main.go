@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -112,10 +114,8 @@ type AnyEntry struct {
 	CoverURL string       `json:"coverUrl,omitempty"`
 	ThumbURL string       `json:"thumbUrl,omitempty"`
 	Files    []FileLink   `json:"files,omitempty"`
-	// Language is a normalized ISO 639-1 code (e.g. "ru", "en") derived
-	// from the entry's dc:language/dcterms:language element, when one of
-	// a handful of common languages is recognized. Empty if absent or
-	// unrecognized.
+	// Language is the entry's dc:language/dcterms:language folded by
+	// normalizeLanguage (e.g. "ru", "en"). Empty if the server gave none.
 	Language    string `json:"language,omitempty"`
 	Series      string `json:"series,omitempty"`
 	SeriesIndex string `json:"seriesIndex,omitempty"`
@@ -136,6 +136,7 @@ type FileLink struct {
 type NavLinks struct {
 	Start string `json:"start,omitempty"`
 	Up    string `json:"up,omitempty"`
+	First string `json:"first,omitempty"`
 	Next  string `json:"next,omitempty"`
 	Prev  string `json:"prev,omitempty"`
 }
@@ -339,6 +340,11 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"url must start with http:// or https://"}`, http.StatusBadRequest)
 			return
 		}
+		// The browser never sees the stored password, so a blank field for
+		// the same server and user means "unchanged", as the form says.
+		if old := getConfig(r); cfg.Password == "" && old != nil && old.URL == cfg.URL && old.Username == cfg.Username {
+			cfg.Password = old.Password
+		}
 		raw, _ := json.Marshal(cfg)
 		encoded := base64.RawURLEncoding.EncodeToString(raw)
 		http.SetCookie(w, &http.Cookie{
@@ -386,7 +392,18 @@ func handleFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	feed, err := fetchFeed(cfg, feedURL)
+	// Ask the server to filter by language itself, so that navigation (letters,
+	// authors, ...) is filtered too and not just the books we can see. OPDS has
+	// no standard parameter for this; "lang" is what opds-ng understands, and
+	// servers that don't know it ignore it or fail, hence the retry without.
+	lang := r.URL.Query().Get("lang")
+	langURL := withLang(feedURL, lang)
+	feed, err := fetchFeed(cfg, langURL)
+	var statusErr httpStatusError
+	if langURL != feedURL && errors.As(err, &statusErr) && statusErr != http.StatusUnauthorized {
+		langURL = feedURL
+		feed, err = fetchFeed(cfg, feedURL)
+	}
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadGateway)
@@ -394,8 +411,80 @@ func handleFeed(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := buildResponse(feed, feedURL, cfg)
+	if langURL != feedURL {
+		resp.stripLang(lang)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
+}
+
+// withLang adds lang to a feed URL, unless the URL already has a language of
+// its own (a server's own link, or one the user configured), which wins.
+func withLang(feedURL, lang string) string {
+	u, err := url.Parse(feedURL)
+	if err != nil || lang == "" || u.Query().Has("lang") {
+		return feedURL
+	}
+	if u.RawQuery != "" {
+		u.RawQuery += "&"
+	}
+	u.RawQuery += "lang=" + url.QueryEscape(lang)
+	return u.String()
+}
+
+// withoutLang undoes withLang on a link the server sent back. It works on the
+// raw string because search templates contain "{searchTerms}", which
+// re-encoding the query would mangle.
+func withoutLang(href, lang string) string {
+	path, query, found := strings.Cut(href, "?")
+	if !found {
+		return href
+	}
+	var kept []string
+	for _, part := range strings.Split(query, "&") {
+		if v, ok := strings.CutPrefix(part, "lang="); ok {
+			if v, err := url.QueryUnescape(v); err == nil && v == lang {
+				continue
+			}
+		}
+		kept = append(kept, part)
+	}
+	if len(kept) == 0 {
+		return path
+	}
+	return path + "?" + strings.Join(kept, "&")
+}
+
+// stripLang removes the language we asked for from every link in the feed
+// (opds-ng repeats it in all of them). The page adds the current one to each
+// request, so a link that kept an old one would survive a filter change.
+func (resp *FeedResponse) stripLang(lang string) {
+	strip := func(hrefs ...*string) {
+		for _, h := range hrefs {
+			*h = withoutLang(*h, lang)
+		}
+	}
+	strip(&resp.SearchURL, &resp.Links.Start, &resp.Links.Up, &resp.Links.First, &resp.Links.Next, &resp.Links.Prev)
+	for i := range resp.Entries {
+		e := &resp.Entries[i]
+		strip(&e.NavURL, &e.SeriesURL)
+		for j := range e.Authors {
+			strip(&e.Authors[j].URL)
+		}
+	}
+}
+
+// httpStatusError is a feed response with an unexpected HTTP status.
+type httpStatusError int
+
+func (e httpStatusError) Error() string {
+	switch int(e) {
+	case http.StatusUnauthorized:
+		return "authentication required (401)"
+	case http.StatusForbidden:
+		return "access denied (403)"
+	}
+	return fmt.Sprintf("server returned %d", int(e))
 }
 
 func fetchFeed(cfg *Config, feedURL string) (*Feed, error) {
@@ -415,14 +504,8 @@ func fetchFeed(cfg *Config, feedURL string) (*Feed, error) {
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, fmt.Errorf("authentication required (401)")
-	}
-	if resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("access denied (403)")
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("server returned %d", resp.StatusCode)
+		return nil, httpStatusError(resp.StatusCode)
 	}
 
 	var feed Feed
@@ -444,6 +527,8 @@ func buildResponse(feed *Feed, baseURL string, cfg *Config) FeedResponse {
 			resp.Links.Start = href
 		case "up":
 			resp.Links.Up = href
+		case "first":
+			resp.Links.First = href
 		case "next":
 			resp.Links.Next = href
 		case "previous", "prev":
@@ -778,38 +863,33 @@ func dcLanguage(e Entry) string {
 	return ""
 }
 
-// languageNames is the small set of languages the UI offers as dedicated
-// filter options. Everything else is only reachable via "All languages".
+// languageNames folds the spellings found in real catalogs to one code. Keep
+// in step with langAliases in opds-ng (shared/store/lang.go): a book that
+// server returns for a language must not then be hidden by our own filter.
 var languageNames = map[string]string{
-	"ru": "ru", "rus": "ru", "russian": "ru",
-	"en": "en", "eng": "en", "english": "en",
-	"fr": "fr", "fre": "fr", "fra": "fr", "french": "fr",
-	"es": "es", "spa": "es", "spanish": "es",
-	"de": "de", "ger": "de", "deu": "de", "german": "de",
+	"rus": "ru", "russian": "ru", "русский": "ru", "рус": "ru",
+	"eng": "en", "english": "en", "английский": "en",
+	"fre": "fr", "fra": "fr", "french": "fr", "французский": "fr",
+	"spa": "es", "spanish": "es", "испанский": "es",
+	"ger": "de", "deu": "de", "german": "de", "немецкий": "de",
+	"und": "", "unknown": "",
 }
 
-// normalizeLanguage maps a raw dc:language value (which may be an ISO
-// 639-1/639-2 code, a BCP-47 tag like "ru-RU", or a bare English name) to a
-// 2-letter code. The 5 languages in languageNames get exact matches (so
-// 3-letter/verbose variants resolve too); anything else that already looks
-// like a bare ISO 639-1 code is passed through as-is (used for the card's
-// language badge, but not offered as a dedicated filter option). Returns
-// "" if the value is empty or doesn't look like a language code.
+var languagePrefix = regexp.MustCompile(`^\s*([a-zа-яё]{1,16})`)
+
+// normalizeLanguage maps a raw dc:language value (an ISO 639-1/639-2 code, a
+// BCP-47 tag like "ru-RU", or a bare name) to a 2-letter code when it's one
+// of languageNames. Any other language keeps its leading word, so it isn't
+// mistaken for a book with no language at all, which is what "" means.
 func normalizeLanguage(raw string) string {
-	raw = strings.ToLower(strings.TrimSpace(raw))
-	if raw == "" {
+	m := languagePrefix.FindStringSubmatch(strings.ToLower(raw))
+	if m == nil {
 		return ""
 	}
-	if i := strings.IndexAny(raw, "-_,; "); i != -1 {
-		raw = raw[:i]
-	}
-	if code, ok := languageNames[raw]; ok {
+	if code, ok := languageNames[m[1]]; ok {
 		return code
 	}
-	if len(raw) == 2 {
-		return raw
-	}
-	return ""
+	return m[1]
 }
 
 func stripHTML(s string) string {

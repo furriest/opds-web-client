@@ -9,6 +9,8 @@ Web frontend for any OPDS catalog server.
 - **Built-in EPUB reader** — "online" button appears on book cards with an EPUB file; opens a full-page reader with light/dark theme, font size controls, keyboard and swipe navigation, and reading progress
 - Cover images when available; cards without covers get a unique color instead of a placeholder
 - Book description shown in card (3 lines); full text on hover tooltip
+- Language filter. With [opds-ng](https://github.com/furriest/opds-ng) it also applies to navigation: letters, authors, series and genres with no books in the selected language are not shown. Other servers ignore the `lang` parameter this relies on, so there only the books on the current page are filtered
+- Books with no language specified can be hidden while filtering or treated as a default language (see settings)
 - Clean browser URLs (`/browse/<path>`, `/dl/<path>`, `/read/<path>`) — the OPDS server address is never exposed in the address bar
 - TLS fingerprint bypass via [utls](https://github.com/refraction-networking/utls) (Chrome preset) — works with servers that block non-browser TLS, e.g. flibusta.is
 - Optional HTTP Basic Auth per server
