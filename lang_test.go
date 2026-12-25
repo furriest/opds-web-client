@@ -74,3 +74,15 @@ func TestBlankPasswordKeepsStoredOne(t *testing.T) {
 		t.Errorf("password sent to a different server")
 	}
 }
+
+func TestMimeToFormatKindle(t *testing.T) {
+	for mime, want := range map[string]string{
+		"application/x-mobipocket-ebook":     "MOBI",
+		"application/vnd.amazon.mobi8-ebook": "AZW3",
+		"application/x-mobi8-ebook":          "AZW3",
+	} {
+		if got := mimeToFormat(mime); got != want {
+			t.Errorf("mimeToFormat(%q) = %q, want %q", mime, got, want)
+		}
+	}
+}

@@ -782,6 +782,8 @@ func mimeToFormat(mime string) string {
 		return "FB2"
 	case "application/x-mobipocket-ebook":
 		return "MOBI"
+	case "application/vnd.amazon.mobi8-ebook", "application/x-mobi8-ebook":
+		return "AZW3"
 	case "application/pdf":
 		return "PDF"
 	case "application/djvu", "image/vnd.djvu":
